@@ -88,21 +88,19 @@ def pdf_blocks(path, page_number):
         # 존재하지 않는 페이지 접근 오류의 사전 방지
         if not 1 <= page_number <= len(doc):
             raise ValueError("페이지 범위 오류")
-        blocks = []
         # 독자 기준 1-기반 번호를 pymupdf 0-기반 인덱스로 환산
         page = doc[page_number - 1]
-        for block in page.get_text("blocks"):
-            # 이미지 등 비텍스트 블록(유형 != 0) 제외
-            if block[6] != 0:
-                continue
-            # JSON 직렬화 가독성과 일관된 비교를 위한 bbox 소수 둘째 자리 반올림
-            blocks.append(
-                {
-                    "block_index": int(block[5]),
-                    "bbox": [round(coord, 2) for coord in block[:4]],
-                    "text": block[4],
-                }
-            )
+        # 매직 인덱스 혼동 방지를 위한 튜플 언패킹 및 비텍스트 블록(block_type != 0) 제외
+        blocks = [
+            {
+                "block_index": int(block_no),
+                # JSON 직렬화 가독성과 일관된 비교를 위한 bbox 소수 둘째 자리 반올림
+                "bbox": [round(coord, 2) for coord in (x0, y0, x1, y1)],
+                "text": text,
+            }
+            for x0, y0, x1, y1, text, block_no, block_type in page.get_text("blocks")
+            if block_type == 0
+        ]
     return blocks
 
 
@@ -116,13 +114,12 @@ def version_table(path):
         words = doc[4].get_text("words", clip=pymupdf.Rect(250, 100, 401, 615))
         groups = {}
         for w in words:
-            x, top, word = w[0], w[1], w[4]
+            # 매직 인덱스 혼동 방지를 위한 단어 좌표·본문 언패킹
+            x, top, _, _, word, *_ = w
             # 미세한 y 오차의 단어를 같은 행으로 묶기 위한 소수 첫째 자리 반올림 키 사용
             y = round(top, 1)
-            cells = groups.setdefault(y, [[], []])
             # x=320을 열 경계로 삼아 미만은 왼쪽 열(0), 이상은 오른쪽 열(1)에 배치
-            column = 0 if x < 320 else 1
-            cells[column].append((x, word))
+            groups.setdefault(y, [[], []])[0 if x < 320 else 1].append((x, word))
         # 행(y) 및 셀 내부 단어(x) 순서를 정렬해 원문 표 읽기 순서 복원
         rows = [
             [" ".join(t for _, t in sorted(cell)) for cell in groups[y]]
@@ -262,6 +259,7 @@ if __name__ == "__main__":
 설계 평가 및 강점 요약
 
 - 관심사 분리: 페이지 텍스트(pdf_pages), 블록 좌표(pdf_blocks), 전용 표 복원(version_table), 시각화(draw_blocks), 배치 실행(run) 분리로 유지보수 용이
+- 가독성 및 안정성: 블록·단어 튜플 언패킹으로 매직 인덱스 오류 가능성 제거 및 list comprehension으로 로직 간결화
 - 방어적 검증: 암호화 PDF 차단, 페이지 범위 검사, Biber 해시 고정, 표 헤더·빈 셀 검증으로 오추출 전파 방지
 - 검토 중심 설계: 빈 페이지(ocr_review_required) 및 반복 머리글/바닥글(candidate_only)을 자동 확정하지 않고 사람 검토 근거로 기록
 - 추적 가능성 확보: 모든 페이지·블록 레코드에 source_file, source_sha256, page_number, parser 버전을 포함해 출처 재현 가능
