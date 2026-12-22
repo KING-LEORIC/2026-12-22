@@ -23,25 +23,59 @@ import numpy as np
 from common.plotting import plt, save_plot
 
 # 공통 실행·저장 유틸리티
+# - os : Tesseract 실행 경로 환경변수(TESSERACT_CMD, OMP_THREAD_LIMIT) 조회·설정
 # - sha256 : 각 원본 이미지의 무결성·출처 해시 기록
 # - write_json : 각 이미지별 OCR 처리 결과를 개별 JSON 파일로 저장
-from common.runtime import sha256, write_json
-
-# 기존 4교시 Tesseract 환경 진단 함수 재사용
-# - check_tesseract : pytesseract 및 eng 언어팩 설치 여부를 예외 안전하게 확인
-from preprocess_ocr import check_tesseract
+from common.runtime import os, sha256, write_json
 
 """
-연습용 이미지 폴더(practice_data/documents/ocr) 이미지별 개별 OCR 스크립트
+연습용 이미지 폴더(practice_data/documents/ocr) 다국어(한·영) 개별 OCR 스크립트
 
 지정 폴더의 모든 .jpg/.jpeg/.png 이미지를 읽어 그레이스케일·Otsu 이진화 비교 이미지와
 이미지별 개별 JSON(<이미지명>.json)을 practice_outputs/에 분리 저장
-기존 4교시 정규 파이프라인(outputs/)을 건드리지 않도록 출력 경로를 완전 분리
+kor 언어팩 설치 시 kor+eng 조합으로 자동 인식하고, 미설치 시 eng로 폴백해
+기존 4교시 정규 파이프라인(outputs/)을 건드리지 않고 한·영 혼합 문서 인식 지원
 """
 
 
+def check_tesseract_multilang():
+    """Tesseract 엔진과 사용 가능한 언어팩(kor/eng)을 진단하고 최적 언어 조합 반환"""
+    try:
+        import pytesseract
+
+        # 다중 코어 환경에서 Tesseract의 과도한 병렬 CPU 점유 완화
+        os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+        pytesseract.pytesseract.tesseract_cmd = (
+            os.getenv("TESSERACT_CMD") or "tesseract"
+        )
+        version = str(pytesseract.get_tesseract_version())
+        languages = set(pytesseract.get_languages(config=""))
+        # 한글+영문 혼합 문서를 우선 지원하되, kor 미설치 환경에서는 eng로 폴백
+        if "kor" in languages and "eng" in languages:
+            lang = "kor+eng"
+        elif "kor" in languages:
+            lang = "kor"
+        elif "eng" in languages:
+            lang = "eng"
+        else:
+            return {
+                "available": False,
+                "reason": "kor/eng 언어팩 없음",
+                "engine": version,
+                "installed_languages": sorted(languages),
+            }
+        return {
+            "available": True,
+            "engine": version,
+            "language": lang,
+            "installed_languages": sorted(languages),
+        }
+    except Exception as e:
+        return {"available": False, "reason": f"{type(e).__name__}: {e}"}
+
+
 def run_practice_ocr(src_dir, out_dir):
-    """src_dir 내 모든 jpg·png 이미지를 전처리·선택 OCR 처리하고 이미지별 JSON 개별 저장"""
+    """src_dir 내 모든 jpg·png 이미지를 전처리·한영 OCR 처리하고 이미지별 JSON 개별 저장"""
     targets = sorted(
         p
         for p in src_dir.iterdir()
@@ -56,7 +90,7 @@ def run_practice_ocr(src_dir, out_dir):
     for p in targets:
         stem_counts[p.stem] = stem_counts.get(p.stem, 0) + 1
 
-    env = check_tesseract()
+    env = check_tesseract_multilang()
     fig_dir = out_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
     saved = []
@@ -69,7 +103,7 @@ def run_practice_ocr(src_dir, out_dir):
         )
         json_path = out_dir / f"{base_name}.json"
 
-        # Windows 비ASCII·한글 경로에서 cv2.imread가 실패하는 문제를 피하기 위해 바이트 버퍼 디코딩 사용
+        # Windows 비ASCII·한글 경로에서 cv2.imread 실패를 피하기 위해 바이트 버퍼 디코딩 사용
         bgr = cv2.imdecode(np.fromfile(str(img_path), dtype=np.uint8), cv2.IMREAD_COLOR)
         if bgr is None:
             payload = {
@@ -109,6 +143,7 @@ def run_practice_ocr(src_dir, out_dir):
             "source_sha256": sha256(img_path),
             "shape": list(bgr.shape),
             "threshold": float(threshold),
+            "language_used": env.get("language"),
             "environment": env,
             "status": "not_run",
             "results": [],
@@ -120,15 +155,17 @@ def run_practice_ocr(src_dir, out_dir):
         else:
             import pytesseract
 
+            lang = env["language"]
             for method, arr in [("gray", gray), ("otsu", binary)]:
                 try:
                     raw = pytesseract.image_to_string(
-                        arr, lang="eng", config="--psm 6", timeout=30
+                        arr, lang=lang, config="--psm 6", timeout=30
                     )
                     text = " ".join(raw.split())
                     payload["results"].append(
                         {
                             "method": method,
+                            "lang": lang,
                             "text": text,
                             "status": "recognized_review_required"
                             if text
@@ -139,6 +176,7 @@ def run_practice_ocr(src_dir, out_dir):
                     payload["results"].append(
                         {
                             "method": method,
+                            "lang": lang,
                             "text": "",
                             "status": "failed",
                             "reason": f"{type(e).__name__}: {e}",
@@ -154,7 +192,9 @@ def run_practice_ocr(src_dir, out_dir):
         write_json(json_path, payload)
         saved.append(json_path)
 
-    print(f"개별 JSON 저장 완료: {len(saved)}개 -> {out_dir}")
+    print(
+        f"개별 JSON 저장 완료 ({env.get('language', 'none')}): {len(saved)}개 -> {out_dir}"
+    )
     return saved
 
 
@@ -168,8 +208,8 @@ if __name__ == "__main__":
 """
 설계 평가 및 강점 요약
 
-- 개별 산출물 분리: 통합 JSON 대신 이미지당 1개 JSON(<파일명>.json)으로 생성해 단건 확인·검수 용이
-- 파일명 충돌 방지: 확장자만 다른 동명 파일 존재 시 _jpg/_png 접미사를 붙여 덮어쓰기 차단
+- 다국어 자동 대응: kor+eng 설치 여부를 자동 진단해 한글 혼합 사진 인식 품질을 확보하고 미설치 시 eng 폴백 지원
+- 개별 산출물 및 충돌 방지: 이미지당 1개 JSON(<파일명>.json) 분리 저장 및 동명 파일 접미사 처리
 - 경로 분리 및 호환성: outputs/와 완전 분리하고 cv2.imdecode + np.fromfile로 Windows 한글 경로 안정 지원
-- 점진적 실행: pytesseract 미설치 환경에서도 비교 이미지·Otsu 임계값·해시·not_run 사유를 이미지별로 정상 기록
+- 추적 가능성 확보: language_used 및 installed_languages를 JSON에 기록해 한글 미인식 원인 즉시 식별
 """
