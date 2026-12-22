@@ -24,7 +24,7 @@ from common.plotting import plt, save_plot
 
 # 공통 실행·저장 유틸리티
 # - sha256 : 각 원본 이미지의 무결성·출처 해시 기록
-# - write_json : 전체 이미지 OCR 처리 결과를 단일 JSON으로 저장
+# - write_json : 각 이미지별 OCR 처리 결과를 개별 JSON 파일로 저장
 from common.runtime import sha256, write_json
 
 # 기존 4교시 Tesseract 환경 진단 함수 재사용
@@ -32,16 +32,16 @@ from common.runtime import sha256, write_json
 from preprocess_ocr import check_tesseract
 
 """
-연습용 이미지 폴더(practice_data/documents/ocr) 일괄 OCR 시연 스크립트
+연습용 이미지 폴더(practice_data/documents/ocr) 이미지별 개별 OCR 스크립트
 
-지정 폴더의 모든 .jpg/.jpeg/.png 이미지를 읽어 그레이스케일·Otsu 이진화 전처리 비교 이미지를 저장하고,
-Tesseract 설치 시 영문 단일 블록(--psm 6) 인식을 수행해 practice_outputs/에 별도 기록
+지정 폴더의 모든 .jpg/.jpeg/.png 이미지를 읽어 그레이스케일·Otsu 이진화 비교 이미지와
+이미지별 개별 JSON(<이미지명>.json)을 practice_outputs/에 분리 저장
 기존 4교시 정규 파이프라인(outputs/)을 건드리지 않도록 출력 경로를 완전 분리
 """
 
 
 def run_practice_ocr(src_dir, out_dir):
-    """src_dir 내 모든 jpg·png 이미지를 전처리·선택 OCR 처리하고 결과 목록 반환"""
+    """src_dir 내 모든 jpg·png 이미지를 전처리·선택 OCR 처리하고 이미지별 JSON 개별 저장"""
     targets = sorted(
         p
         for p in src_dir.iterdir()
@@ -51,22 +51,36 @@ def run_practice_ocr(src_dir, out_dir):
         print(f"대상 이미지 없음: {src_dir}")
         return []
 
+    # 확장자만 다른 동명 파일(예: a.jpg, a.png) 덮어쓰기 방지
+    stem_counts = {}
+    for p in targets:
+        stem_counts[p.stem] = stem_counts.get(p.stem, 0) + 1
+
     env = check_tesseract()
     fig_dir = out_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    results = []
+    saved = []
 
     for img_path in targets:
+        base_name = (
+            f"{img_path.stem}_{img_path.suffix.lstrip('.').lower()}"
+            if stem_counts[img_path.stem] > 1
+            else img_path.stem
+        )
+        json_path = out_dir / f"{base_name}.json"
+
         # Windows 비ASCII·한글 경로에서 cv2.imread가 실패하는 문제를 피하기 위해 바이트 버퍼 디코딩 사용
         bgr = cv2.imdecode(np.fromfile(str(img_path), dtype=np.uint8), cv2.IMREAD_COLOR)
         if bgr is None:
-            results.append(
-                {
-                    "file": img_path.name,
-                    "status": "failed",
-                    "reason": "이미지 디코딩 실패",
-                }
-            )
+            payload = {
+                "file": img_path.name,
+                "source_dir": str(src_dir),
+                "environment": env,
+                "status": "failed",
+                "reason": "이미지 디코딩 실패",
+            }
+            write_json(json_path, payload)
+            saved.append(json_path)
             continue
 
         # cv2.imdecode는 BGR 순서를 반환하므로 BGR2GRAY로 밝기 변환
@@ -87,20 +101,22 @@ def run_practice_ocr(src_dir, out_dir):
             ax.imshow(arr, cmap="gray", vmin=0, vmax=255)
             ax.set_title(title)
             ax.axis("off")
-        save_plot(fig, fig_dir / f"{img_path.stem}_ocr_prep.png")
+        save_plot(fig, fig_dir / f"{base_name}_ocr_prep.png")
 
-        item = {
+        payload = {
             "file": img_path.name,
+            "source_dir": str(src_dir),
             "source_sha256": sha256(img_path),
             "shape": list(bgr.shape),
             "threshold": float(threshold),
+            "environment": env,
             "status": "not_run",
             "results": [],
         }
 
         # Tesseract·언어팩 미설치 시 중단 없이 not_run 사유만 기록
         if not env["available"]:
-            item["reason"] = env["reason"]
+            payload["reason"] = env["reason"]
         else:
             import pytesseract
 
@@ -110,7 +126,7 @@ def run_practice_ocr(src_dir, out_dir):
                         arr, lang="eng", config="--psm 6", timeout=30
                     )
                     text = " ".join(raw.split())
-                    item["results"].append(
+                    payload["results"].append(
                         {
                             "method": method,
                             "text": text,
@@ -120,7 +136,7 @@ def run_practice_ocr(src_dir, out_dir):
                         }
                     )
                 except Exception as e:
-                    item["results"].append(
+                    payload["results"].append(
                         {
                             "method": method,
                             "text": "",
@@ -128,23 +144,18 @@ def run_practice_ocr(src_dir, out_dir):
                             "reason": f"{type(e).__name__}: {e}",
                         }
                     )
-            item["status"] = (
+            payload["status"] = (
                 "review_required"
-                if all(r["text"] for r in item["results"])
+                if all(r["text"] for r in payload["results"])
                 else "empty_or_failed"
             )
 
-        results.append(item)
+        # 이미지 1건당 개별 JSON 파일로 저장
+        write_json(json_path, payload)
+        saved.append(json_path)
 
-    payload = {
-        "source_dir": str(src_dir),
-        "environment": env,
-        "count": len(results),
-        "items": results,
-    }
-    write_json(out_dir / "practice_ocr_results.json", payload)
-    print(f"저장 완료: {len(results)}장 -> {out_dir / 'practice_ocr_results.json'}")
-    return results
+    print(f"개별 JSON 저장 완료: {len(saved)}개 -> {out_dir}")
+    return saved
 
 
 # 스크립트 직접 실행 시 mentee/03_advanced/04_ocr_processing/practice_outputs로 분리 저장
@@ -157,8 +168,8 @@ if __name__ == "__main__":
 """
 설계 평가 및 강점 요약
 
-- 경로 분리: 정규 파이프라인(outputs/)과 연습 산출물(practice_outputs/)을 완전 분리해 fingerprint·채점 결과 보호
-- Windows 호환성: cv2.imdecode + np.fromfile 조합으로 한글·공백 경로 디코딩 실패 방지
-- 점진적 실행: pytesseract 미설치 환경에서도 전처리 비교 이미지·Otsu 임계값·해시를 먼저 생성하고 not_run 사유 기록
-- 기존 로직 재사용: check_tesseract()를 그대로 호출해 환경 진단 기준 일관성 유지
+- 개별 산출물 분리: 통합 JSON 대신 이미지당 1개 JSON(<파일명>.json)으로 생성해 단건 확인·검수 용이
+- 파일명 충돌 방지: 확장자만 다른 동명 파일 존재 시 _jpg/_png 접미사를 붙여 덮어쓰기 차단
+- 경로 분리 및 호환성: outputs/와 완전 분리하고 cv2.imdecode + np.fromfile로 Windows 한글 경로 안정 지원
+- 점진적 실행: pytesseract 미설치 환경에서도 비교 이미지·Otsu 임계값·해시·not_run 사유를 이미지별로 정상 기록
 """
